@@ -1,0 +1,27 @@
+appId: io.github.scmwjtt.speaker
+productName: Speaker
+electronDist: node_modules/electron/dist
+asar: false
+npmRebuild: false
+publish: null
+directories:
+  output: dist
+files:
+  - src/**
+  - package.json
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  signExecutable: false
+nsis:
+  artifactName: Speaker-Setup-${version}-x64.${ext}
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  createStartMenuShortcut: true
+  createDesktopShortcut: true
+  deleteAppDataOnUninstall: false
+  differentialPackage: false

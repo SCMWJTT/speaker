@@ -1,0 +1,12 @@
+node_modules/
+dist/
+__pycache__/
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.opus
+*.aif
+*.aiff
+

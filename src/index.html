@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; media-src speaker-audio:; object-src 'none'; base-uri 'none'">
+  <title>Speaker</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="renderer.js" defer></script>
+</head>
+<body>
+  <header class="titlebar">
+    <span class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Speaker</span>
+    <span class="title-divider"></span>
+    <button id="engine-button" class="quiet title-action">Engine settings</button>
+  </header>
+  <div class="workspace">
+    <aside class="voice-panel panel" aria-labelledby="voices-heading">
+      <div class="panel-heading"><h2 id="voices-heading">Reference voices</h2><button class="icon-button" id="add-voice" aria-label="Add reference voices" title="Add reference voices">+</button></div>
+      <div id="voice-list" class="voice-list" aria-label="Choose reference voice"></div>
+      <button id="preview-voice" class="button voice-preview" disabled>▶ Preview reference</button>
+      <audio id="reference-player" preload="none"></audio>
+    </aside>
+    <main class="script-panel" aria-labelledby="script-heading">
+      <div class="document-bar">
+        <h1 id="script-heading">Passage</h1>
+        <div class="button-row"><button class="quiet" id="open-passage">Open text</button><button class="quiet" id="save-passage">Save text</button></div>
+      </div>
+      <label class="sr-only" for="title">Passage title</label>
+      <input class="passage-title" id="title" placeholder="Untitled passage" maxlength="90">
+      <section class="editor" aria-label="Script editor">
+        <div class="toolbar">
+          <button class="cue" id="emphasis" title="Emphasize the selected words"><strong>Emphasis</strong></button>
+          <label class="sr-only" for="tone">Apply tone to selected text</label>
+          <select id="tone" class="cue">
+            <option value="">Tone</option><option value="warm">Warm</option><option value="excited">Excited</option>
+            <option value="tense">Tense</option><option value="somber">Somber</option>
+            <option value="gentle">Gentle</option><option value="neutral">Neutral</option>
+          </select>
+          <span class="toolbar-divider"></span>
+          <label class="pause-control"><span>Pause</span><input type="number" id="pause-length" min="0.05" max="15" step="0.05" value="0.5" aria-label="Pause length in seconds"><span>s</span></label>
+          <button class="cue" id="pause">Insert</button>
+        </div>
+        <label class="sr-only" for="text">Passage text and delivery cues</label>
+        <textarea id="text" spellcheck="true" maxlength="24000" placeholder="Paste or write the words you want spoken."></textarea>
+        <div class="editor-footer"><span id="editor-help">Select words to apply a tone or emphasis.</span><span id="word-count">0 words</span></div>
+      </section>
+      <section class="take" aria-labelledby="take-heading">
+        <div class="take-heading"><h2 id="take-heading">Rendered take</h2><span id="take-length">—</span></div>
+        <div class="transport">
+          <button id="play" class="play-button" disabled aria-label="Play take">▶</button>
+          <input id="seek" aria-label="Playback position" type="range" min="0" max="1" step="0.01" value="0" disabled>
+          <span id="play-time">0:00</span>
+          <button id="export" class="button" disabled>Export WAV</button>
+        </div>
+        <audio id="take-player" preload="metadata"></audio>
+        <div class="take-details"><span id="take-details">Render a passage to preview the audio.</span><button id="show-export" class="quiet" hidden>Show file</button></div>
+      </section>
+    </main>
+    <aside class="settings-panel panel" aria-labelledby="timing-heading">
+      <div class="panel-heading"><h2 id="timing-heading">Timing</h2></div>
+      <div class="timing-readout"><span>Estimated duration</span><output id="estimate">—</output></div>
+      <div class="slot-meter" id="slot-meter" hidden><progress id="slot-progress" max="1" value="0" aria-label="Estimated portion of the slot"></progress><span id="slot-note"></span></div>
+      <label class="setting"><span>Video slot</span><span class="number-field"><input type="number" id="target" min="0.5" max="1800" step="0.1" placeholder="Optional"><span>sec</span></span></label>
+      <label class="check"><input id="fit" type="checkbox" disabled><span>Fit WAV to slot</span></label>
+      <p class="hint">Fit adds silence or speeds up speech. Marked pauses keep their length.</p>
+      <hr>
+      <div class="slider-header"><label for="speed">Speech speed</label><output id="speed-label">1.00×</output></div>
+      <input id="speed" type="range" min="0.7" max="1.5" step="0.01" value="1">
+      <div class="range-labels"><span>Slower</span><span>Faster</span></div>
+      <label class="setting baseline"><span>Estimate baseline</span><span class="number-field"><input type="number" id="wpm" min="70" max="300" step="1" value="155"><span>wpm</span></span></label>
+      <details class="advanced"><summary>Render options</summary>
+        <label class="setting"><span>Device</span><select id="device"><option value="auto">Auto</option><option value="cuda">GPU</option><option value="cpu">CPU</option></select></label>
+        <label class="setting"><span>Seed</span><input type="number" id="seed" min="0" max="4294967295" step="1" value="92473"></label>
+      </details>
+      <div class="render-area">
+        <progress id="render-progress" max="1" value="0" hidden aria-label="Render progress"></progress>
+        <button id="render" class="primary" disabled>Render passage <kbd>Ctrl ↵</kbd></button>
+        <button id="cancel" class="button" hidden>Cancel render</button>
+      </div>
+    </aside>
+  </div>
+  <footer class="status"><span class="status-dot"></span><span id="status" aria-live="polite">Checking the local engine…</span><span class="status-end">WAV · 48 kHz · 24-bit</span></footer>
+  <dialog id="engine-dialog">
+    <form method="dialog" class="dialog-heading"><h2>Engine settings</h2><button class="quiet" aria-label="Close engine settings">Close</button></form>
+    <p id="engine-details"></p>
+    <div id="engine-paths"></div>
+  </dialog>
+</body>
+</html>
+
