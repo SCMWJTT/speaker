@@ -2,7 +2,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('speaker', {
   initial: () => ipcRenderer.invoke('initial'),
-  pickVoices: () => ipcRenderer.invoke('pick-voices'),
+  pickReference: slot => ipcRenderer.invoke('pick-reference', slot),
+  clearReference: slot => ipcRenderer.invoke('clear-reference', slot),
+  openReferenceFolder: () => ipcRenderer.invoke('open-reference-folder'),
+  saveReference: payload => ipcRenderer.invoke('save-reference', payload),
   pickEnginePath: key => ipcRenderer.invoke('pick-engine-path', key),
   openPassage: () => ipcRenderer.invoke('open-passage'),
   savePassage: payload => ipcRenderer.invoke('save-passage', payload),
@@ -13,4 +16,3 @@ contextBridge.exposeInMainWorld('speaker', {
   showExport: () => ipcRenderer.invoke('show-export'),
   onProgress: callback => ipcRenderer.on('render-progress', (_event, payload) => callback(payload))
 });
-

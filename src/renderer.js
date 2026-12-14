@@ -1,11 +1,13 @@
 const $ = id => document.getElementById(id);
 const api = window.speaker;
-const draftKey = 'speaker.passage.v1';
+const draftKey = 'speaker.passage.v2';
 const fields = ['title', 'text', 'target', 'speed', 'wpm', 'device', 'seed'];
 const referencePlayer = $('reference-player');
 const takePlayer = $('take-player');
-let library = [];
-let voiceId;
+let references = {};
+let mode = 'narration';
+let drafts = {};
+let requiredSpeakers = [];
 let engine;
 let rendered;
 let busy = false;
@@ -13,25 +15,64 @@ let canRender = false;
 let estimateVersion = 0;
 let estimateTimer;
 
-function restoreDraft() {
-  const example = {
+const defaultFields = Object.fromEntries(fields.map(key => [key, $(key).value]));
+const examples = {
+  narration: {
     title: 'An opening line',
     text: '[tone=warm]Every place has a story.[/tone] [pause=0.5] But this one starts with [emphasis]a sound[/emphasis] no one could explain.'
-  };
-  let stored = {};
-  try { stored = JSON.parse(localStorage.getItem(draftKey) || '{}') || {}; } catch {}
-  for (const key of fields) {
-    if (typeof (stored[key] ?? example[key]) === 'string') $(key).value = stored[key] ?? example[key];
+  },
+  dialogue: {
+    title: 'The open door',
+    text: 'Speaker 1: [tone=tense]I thought I heard someone outside.[/tone]\nSpeaker 2: [tone=gentle]It was me. I forgot my keys.[/tone]\nSpeaker 1: Come in. It’s freezing.'
   }
-  voiceId = stored.voiceId;
-  $('fit').checked = stored.fit === true;
+};
+
+function restoreDraft() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(draftKey) || 'null');
+    if (saved?.drafts) {
+      drafts = saved.drafts;
+      if (saved.mode === 'dialogue') mode = saved.mode;
+    } else {
+      const previous = JSON.parse(localStorage.getItem('speaker.passage.v1') || 'null');
+      if (previous) drafts.narration = previous;
+    }
+  } catch {}
+  loadDraft();
+}
+
+function loadDraft() {
+  const saved = { ...defaultFields, ...examples[mode], ...drafts[mode] };
+  for (const key of fields) $(key).value = saved[key];
+  $('fit').checked = saved.fit === true;
+  $('narration-tab').setAttribute('aria-pressed', mode === 'narration');
+  $('dialogue-tab').setAttribute('aria-pressed', mode === 'dialogue');
+  $('speaker-tools').hidden = mode !== 'dialogue';
+  $('script-heading').textContent = mode === 'dialogue' ? 'Dialogue passage' : 'Passage';
+  window.dispatchEvent(new CustomEvent('speaker-mode', { detail: mode }));
+  updateReferences(references);
 }
 
 function persistDraft() {
   const values = Object.fromEntries(fields.map(key => [key, $(key).value]));
+  drafts[mode] = { ...values, fit: $('fit').checked };
   try {
-    localStorage.setItem(draftKey, JSON.stringify({ ...values, voiceId, fit: $('fit').checked }));
+    localStorage.setItem(draftKey, JSON.stringify({ mode, drafts }));
   } catch {}
+}
+
+function setMode(next) {
+  if (next === mode || busy) return;
+  persistDraft();
+  mode = next;
+  loadDraft();
+  changed();
+}
+
+function editorHint() {
+  return mode === 'dialogue'
+    ? 'Start each turn with Speaker 1: or Speaker 2:. Select words to add a cue.'
+    : 'Select words to apply a tone or emphasis.';
 }
 
 function payload() {
@@ -44,7 +85,7 @@ function payload() {
     fit: $('fit').checked,
     device: $('device').value,
     seed: $('seed').valueAsNumber,
-    voice: voiceId
+    mode
   };
 }
 
@@ -59,7 +100,14 @@ function errorText(error) {
 }
 
 function updateButtons() {
-  $('render').disabled = busy || !canRender || !voiceId || engine?.problems.length !== 0;
+  const ready = mode === 'dialogue'
+    ? requiredSpeakers.every(speaker => references['speaker' + speaker])
+    : references.narrator;
+  $('render').disabled = busy || !canRender || !ready || engine?.problems.length !== 0;
+  $('render').title = ready ? '' : 'Load a reference file for each speaker in this passage.';
+  $('capture-open').disabled = busy;
+  $('narration-tab').disabled = busy;
+  $('dialogue-tab').disabled = busy;
   $('export').disabled = busy || !rendered;
   $('cancel').hidden = !busy;
 }
@@ -92,13 +140,14 @@ async function previewEstimate() {
     if (version !== estimateVersion) return;
     $('word-count').textContent = result.words + (result.words === 1 ? ' word' : ' words');
     $('estimate').textContent = result.words ? duration(result.seconds) : '—';
-    $('editor-help').textContent = 'Select words to apply a tone or emphasis.';
+    $('editor-help').textContent = editorHint();
     $('editor-help').classList.remove('error');
     if (state.target > 0) {
       $('slot-progress').value = Math.min(1, result.seconds / state.target);
       $('slot-meter').classList.toggle('over', result.seconds > state.target + 0.015);
       $('slot-note').textContent = result.words ? slotOutcome(result.seconds, state.target) : 'Enter a passage to estimate.';
     }
+    requiredSpeakers = result.speakers;
     canRender = result.words > 0;
   } catch (error) {
     if (version !== estimateVersion) return;
@@ -153,42 +202,67 @@ function insertPause() {
   changed();
 }
 
-function updateVoices(items, selected) {
-  library = items;
-  const next = library.some(item => item.id === selected) ? selected : library[0]?.id;
-  if (next !== voiceId) {
-    referencePlayer.pause();
-    referencePlayer.removeAttribute('src');
-    referencePlayer.load();
+function updateReferencePlayback() {
+  for (const button of $('reference-slots').querySelectorAll('[data-preview]')) {
+    const playing = !referencePlayer.paused && references[button.dataset.preview]?.url === referencePlayer.src;
+    button.textContent = playing ? 'Pause' : 'Preview';
   }
-  voiceId = next;
-  const list = $('voice-list');
+}
+
+function updateReferences(items) {
+  references = items;
+  const list = $('reference-slots');
+  referencePlayer.pause();
   list.replaceChildren();
-  if (!library.length) {
-    const message = document.createElement('p');
-    message.className = 'empty-list';
-    message.textContent = 'Add an audio sample to use as a reference.';
-    list.append(message);
+  const slots = mode === 'dialogue'
+    ? [['speaker1', 'Speaker 1'], ['speaker2', 'Speaker 2']]
+    : [['narrator', 'Narrator']];
+  for (const [slot, label] of slots) {
+    const item = references[slot];
+    const card = document.createElement('section');
+    card.className = 'reference-card';
+    const title = document.createElement('h3');
+    title.textContent = label;
+    const file = document.createElement('p');
+    file.textContent = item?.name || 'No reference selected';
+    file.title = item?.file || '';
+    const actions = document.createElement('div');
+    actions.className = 'reference-actions';
+    const load = document.createElement('button');
+    load.className = 'button';
+    load.dataset.load = slot;
+    load.textContent = 'Load file…';
+    actions.append(load);
+    if (item) {
+      const preview = document.createElement('button');
+      preview.className = 'quiet';
+      preview.dataset.preview = slot;
+      preview.textContent = 'Preview';
+      const clear = document.createElement('button');
+      clear.className = 'quiet clear-reference';
+      clear.dataset.clear = slot;
+      clear.textContent = '×';
+      clear.title = 'Clear ' + label + ' assignment';
+      clear.setAttribute('aria-label', clear.title);
+      actions.append(preview, clear);
+    }
+    card.append(title, file, actions);
+    list.append(card);
   }
-  for (const item of library) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'voice-item';
-    button.dataset.voice = item.id;
-    button.setAttribute('aria-pressed', item.id === voiceId);
-    button.title = item.name;
-    const icon = document.createElement('span');
-    icon.className = 'voice-icon';
-    icon.setAttribute('aria-hidden', 'true');
-    icon.textContent = '∿';
-    const title = document.createElement('span');
-    title.textContent = item.name;
-    button.append(icon, title);
-    list.append(button);
-  }
-  $('preview-voice').disabled = !voiceId;
-  persistDraft();
   updateButtons();
+}
+
+function markSpeaker(speaker) {
+  const text = $('text');
+  const position = text.selectionStart;
+  const start = position > 0 ? text.value.lastIndexOf('\n', position - 1) + 1 : 0;
+  const previous = /^\s*(?:speaker\s*[12]\s*:|\[speaker\s*[12]\]\s*:?) */i.exec(text.value.slice(start).split('\n')[0]);
+  const label = 'Speaker ' + speaker + ': ';
+  text.setRangeText(label, start, start + (previous?.[0].length || 0), 'preserve');
+  const cursor = Math.max(start + label.length, position + label.length - (previous?.[0].length || 0));
+  text.setSelectionRange(cursor, cursor);
+  text.focus();
+  changed();
 }
 
 function updateEngine(config) {
@@ -266,35 +340,41 @@ function action(id, handler) {
 
 restoreDraft();
 for (const name of [...fields, 'fit']) $(name).addEventListener('input', changed);
-$('voice-list').addEventListener('click', event => {
-  const button = event.target.closest('.voice-item');
+$('reference-slots').addEventListener('click', async event => {
+  const button = event.target.closest('button');
   if (!button) return;
-  updateVoices(library, button.dataset.voice);
-  $('voice-list').querySelector('[aria-pressed="true"]')?.focus();
-});
-action('add-voice', async () => {
-  const response = await api.pickVoices();
-  if (response) updateVoices(response.voices, response.selected);
-});
-action('preview-voice', async () => {
-  const voice = library.find(item => item.id === voiceId);
-  if (!voice) return;
-  if (!referencePlayer.paused) {
-    referencePlayer.pause();
-  } else {
-    takePlayer.pause();
-    if (referencePlayer.src !== voice.url) referencePlayer.src = voice.url;
-    await referencePlayer.play();
+  try {
+    if (button.dataset.load) {
+      const chosen = await api.pickReference(button.dataset.load);
+      if (chosen) updateReferences(chosen);
+    } else if (button.dataset.clear) {
+      updateReferences(await api.clearReference(button.dataset.clear));
+    } else if (button.dataset.preview) {
+      const voice = references[button.dataset.preview];
+      if (!voice) return;
+      if (!referencePlayer.paused && referencePlayer.src === voice.url) {
+        referencePlayer.pause();
+      } else {
+        takePlayer.pause();
+        if (referencePlayer.src !== voice.url) referencePlayer.src = voice.url;
+        await referencePlayer.play();
+      }
+    }
+  } catch (error) {
+    status(errorText(error), true);
   }
 });
-for (const event of ['play', 'pause', 'ended']) {
-  referencePlayer.addEventListener(event, () => {
-    $('preview-voice').textContent = referencePlayer.paused ? '▶ Preview reference' : 'Ⅱ Pause reference';
-  });
-}
+for (const event of ['play', 'pause', 'ended']) referencePlayer.addEventListener(event, updateReferencePlayback);
+window.addEventListener('speaker-references', event => updateReferences(event.detail));
+action('reference-folder', () => api.openReferenceFolder());
+action('narration-tab', () => setMode('narration'));
+action('dialogue-tab', () => setMode('dialogue'));
+action('speaker1-mark', () => markSpeaker(1));
+action('speaker2-mark', () => markSpeaker(2));
 action('open-passage', async () => {
   const result = await api.openPassage();
   if (result) {
+    if (/^\s*(?:speaker\s*[12]\s*:|\[speaker\s*[12]\])/im.test(result.text)) setMode('dialogue');
     $('text').value = result.text;
     $('title').value = result.title;
     changed();
@@ -350,8 +430,8 @@ api.onProgress(progress => {
   }
 });
 api.initial().then(result => {
-  updateVoices(result.voices, voiceId);
+  updateReferences(result.references);
+  $('reference-folder').title = result.referenceFolder;
   updateEngine(result.engine);
   return previewEstimate();
 }).catch(error => status(errorText(error), true));
-

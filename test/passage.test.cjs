@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parsePassage, estimatePassage, renderPlan } = require('../src/passage.cjs');
+const { parsePassage, parseDialogue, estimatePassage, renderPlan } = require('../src/passage.cjs');
 
 test('handles nested cues and attaches punctuation to the selected phrase', () => {
   const pieces = parsePassage('[tone=warm]Good [emphasis]morning[/emphasis]![/tone] [pause=0.5] Welcome back.');
@@ -38,3 +38,19 @@ test('keeps all words in long text while dividing it into renderable pieces', ()
   assert.equal(plan.map(piece => piece.text).join(' '), text);
 });
 
+test('parses labelled turns, marks both voices, and inserts a natural speaker-change gap', () => {
+  const pieces = parseDialogue('Speaker 1: [tone=warm]Hello.[/tone]\n[Speaker 2] Hi there.\nSpeaker 1: [pause=0.5] Come in.');
+  const plan = renderPlan(pieces);
+  assert.deepEqual(plan.map(piece => piece.speaker || piece.seconds), [1, 0.28, 2, 0.5, 1]);
+  assert.deepEqual(plan.filter(piece => piece.type === 'speech').map(piece => piece.text), ['Hello.', 'Hi there.', 'Come in.']);
+  const timing = estimatePassage(pieces, { speed: 1, wpm: 150 });
+  assert.equal(timing.words, 5);
+  assert.equal(timing.pauses, 0.78);
+});
+
+test('requires speaker labels and includes continuation lines without speaking the labels', () => {
+  assert.throws(() => parseDialogue('Hello.\nSpeaker 1: How are you?'), /first line/);
+  const plan = renderPlan(parseDialogue('Speaker 2: Hello.\nHow are you?'));
+  assert.equal(plan[0].speaker, 2);
+  assert.equal(plan[0].text, 'Hello.\nHow are you?');
+});

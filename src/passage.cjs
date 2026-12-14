@@ -69,6 +69,39 @@ function parsePassage(source) {
   return pieces;
 }
 
+function parseDialogue(source) {
+  if (typeof source !== 'string' || source.length > 24_000) {
+    throw new Error('Keep each passage under 24,000 characters.');
+  }
+  const turns = [];
+  let turn;
+  for (const [index, line] of source.split(/\r?\n/).entries()) {
+    const match = /^\s*(?:speaker\s*([12])\s*:|\[speaker\s*([12])\]\s*:?)\s*(.*)$/i.exec(line);
+    if (match) {
+      turn = { speaker: Number(match[1] || match[2]), text: match[3] };
+      turns.push(turn);
+    } else if (turn) {
+      turn.text += '\n' + line;
+    } else if (line.trim()) {
+      throw new Error('Label the first line “Speaker 1:” or “Speaker 2:” (line ' + (index + 1) + ').');
+    }
+  }
+
+  const result = [];
+  let previous;
+  for (const { speaker, text } of turns) {
+    const pieces = parsePassage(text).map(piece => piece.type === 'speech' ? { ...piece, speaker } : piece);
+    if (!pieces.length) continue;
+    const hasSpeech = pieces.some(piece => piece.type === 'speech');
+    if (hasSpeech && previous && previous !== speaker && result.at(-1)?.type !== 'pause' && pieces[0].type !== 'pause') {
+      result.push({ type: 'pause', seconds: 0.28 });
+    }
+    result.push(...pieces);
+    if (hasSpeech) previous = speaker;
+  }
+  return result;
+}
+
 function speedFor(piece) {
   return tones[piece.tone].pace * (piece.emphasis ? 0.86 : 1);
 }
@@ -110,11 +143,11 @@ function renderPlan(pieces) {
     return splitSpeech(piece.text).map(text => ({
       type: 'speech',
       text,
+      ...(piece.speaker ? { speaker: piece.speaker } : {}),
       pace: speedFor(piece),
       expression: Math.min(0.98, tones[piece.tone].strength + (piece.emphasis ? 0.23 : 0))
     }));
   });
 }
 
-module.exports = { tones, parsePassage, estimatePassage, renderPlan };
-
+module.exports = { tones, parsePassage, parseDialogue, estimatePassage, renderPlan };

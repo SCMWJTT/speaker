@@ -52,14 +52,18 @@ def render(settings):
 
     ffmpeg_path = settings["ffmpeg"]
     output = Path(settings["output"])
-    reference = output.with_name("conditioning.wav")
-    ffmpeg(ffmpeg_path, [
-        "-y", "-i", settings["voice"], "-t", "20", "-vn",
-        "-ar", str(SOURCE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(reference),
-    ])
-    reference_samples, _ = sf.read(reference, dtype="float32")
-    if len(reference_samples) < SOURCE_RATE or np.max(np.abs(reference_samples)) < 0.002:
-        raise RuntimeError("Choose a reference with at least one second of audible speech.")
+    references = {}
+    for speaker, file in settings["voices"].items():
+        reference = output.with_name(f"conditioning-{speaker}.wav")
+        ffmpeg(ffmpeg_path, [
+            "-y", "-i", file, "-t", "20", "-vn",
+            "-ar", str(SOURCE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(reference),
+        ])
+        reference_samples, _ = sf.read(reference, dtype="float32")
+        if len(reference_samples) < SOURCE_RATE or np.max(np.abs(reference_samples)) < 0.002:
+            label = f"Speaker {speaker}" if speaker != "0" else "Narrator"
+            raise RuntimeError(f"{label} needs a reference with at least one second of audible speech.")
+        references[int(speaker)] = reference
 
     device = settings["device"]
     if device == "auto":
@@ -82,6 +86,7 @@ def render(settings):
         spoken += 1
         event(phase=f"Rendering passage {spoken} of {speech_count}", step=spoken, total=speech_count)
         torch.manual_seed(settings["seed"] + spoken - 1)
+        reference = references[piece.get("speaker", 0)]
         wav = model.generate(
             piece["text"], audio_prompt_path=str(reference),
             exaggeration=piece["expression"], temperature=0.72, cfg_weight=0.50,
@@ -148,4 +153,3 @@ if __name__ == "__main__":
         traceback.print_exc()
         event(error=str(error))
         sys.exit(1)
-

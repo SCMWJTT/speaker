@@ -7,18 +7,26 @@
   <title>Speaker</title>
   <link rel="stylesheet" href="styles.css">
   <script src="renderer.js" defer></script>
+  <script src="capture.js" defer></script>
 </head>
 <body>
   <header class="titlebar">
     <span class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Speaker</span>
     <span class="title-divider"></span>
+    <nav class="mode-tabs" aria-label="Passage type">
+      <button id="narration-tab" class="quiet" aria-pressed="true">Narration</button>
+      <button id="dialogue-tab" class="quiet" aria-pressed="false">Dialogue</button>
+    </nav>
     <button id="engine-button" class="quiet title-action">Engine settings</button>
   </header>
   <div class="workspace">
     <aside class="voice-panel panel" aria-labelledby="voices-heading">
-      <div class="panel-heading"><h2 id="voices-heading">Reference voices</h2><button class="icon-button" id="add-voice" aria-label="Add reference voices" title="Add reference voices">+</button></div>
-      <div id="voice-list" class="voice-list" aria-label="Choose reference voice"></div>
-      <button id="preview-voice" class="button voice-preview" disabled>▶ Preview reference</button>
+      <div class="panel-heading"><h2 id="voices-heading">Voice references</h2></div>
+      <div id="reference-slots" class="reference-slots"></div>
+      <div class="reference-tools">
+        <button id="capture-open" class="button capture-button"><i aria-hidden="true"></i> Capture system audio</button>
+        <button id="reference-folder" class="quiet">Open reference folder</button>
+      </div>
       <audio id="reference-player" preload="none"></audio>
     </aside>
     <main class="script-panel" aria-labelledby="script-heading">
@@ -30,6 +38,7 @@
       <input class="passage-title" id="title" placeholder="Untitled passage" maxlength="90">
       <section class="editor" aria-label="Script editor">
         <div class="toolbar">
+          <span id="speaker-tools" class="speaker-tools" hidden><button id="speaker1-mark" class="cue" title="Label the current line as Speaker 1">Speaker 1</button><button id="speaker2-mark" class="cue" title="Label the current line as Speaker 2">Speaker 2</button></span>
           <button class="cue" id="emphasis" title="Emphasize the selected words"><strong>Emphasis</strong></button>
           <label class="sr-only" for="tone">Apply tone to selected text</label>
           <select id="tone" class="cue">
@@ -81,6 +90,29 @@
     </aside>
   </div>
   <footer class="status"><span class="status-dot"></span><span id="status" aria-live="polite">Checking the local engine…</span><span class="status-end">WAV · 48 kHz · 24-bit</span></footer>
+  <dialog id="capture-dialog" aria-labelledby="capture-title">
+    <div class="dialog-heading"><h2 id="capture-title">Capture system audio</h2><button id="capture-close" class="quiet">Close</button></div>
+    <p class="capture-hint">Play the source on this computer. Capture a stretch with one clear speaker, then trim the recording to the part you want.</p>
+    <div class="capture-transport">
+      <button id="capture-start" class="button capture-button"><i aria-hidden="true"></i> Start recording</button>
+      <button id="capture-stop" class="button" disabled>Stop</button>
+      <output id="capture-clock">0.0 s</output>
+    </div>
+    <p id="capture-status" class="hint" aria-live="polite"></p>
+    <section id="capture-edit" aria-label="Trim and save reference audio" hidden>
+      <canvas id="capture-waveform" height="72" aria-label="Recording waveform and trim selection"></canvas>
+      <div class="capture-trim">
+        <label>Start (s)<input id="capture-from" type="number" step="0.01" min="0"></label>
+        <label>End (s)<input id="capture-to" type="number" step="0.01" min="0"></label>
+        <button id="capture-preview" class="button">▶ Play selection</button>
+      </div>
+      <div class="capture-save">
+        <label>File name<input id="capture-name" type="text" maxlength="90" placeholder="Reference voice"></label>
+        <label>Assign to<select id="capture-assign"><option value="">Save only</option><option value="narrator">Narrator</option><option value="speaker1">Speaker 1</option><option value="speaker2">Speaker 2</option></select></label>
+        <button id="capture-save" class="primary">Save WAV</button>
+      </div>
+    </section>
+  </dialog>
   <dialog id="engine-dialog">
     <form method="dialog" class="dialog-heading"><h2>Engine settings</h2><button class="quiet" aria-label="Close engine settings">Close</button></form>
     <p id="engine-details"></p>
@@ -88,4 +120,3 @@
   </dialog>
 </body>
 </html>
-
