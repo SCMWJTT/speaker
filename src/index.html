@@ -191,6 +191,7 @@
     <p class="capture-hint">Play the source on this computer. Capture a stretch with one clear speaker, then trim the recording to the part you want.</p>
     <label class="setting capture-kind">Save as<select id="capture-kind"><option value="voices">Voice reference</option><option value="effects">Sound effect</option></select></label>
     <p id="capture-destination" class="hint"></p>
+    <label class="setting capture-kind">Trim from start by default (s)<input id="capture-auto-trim" type="number" min="0" max="120" step="0.01" value="0"></label>
     <div class="capture-transport">
       <button id="capture-start" class="button capture-button"><i aria-hidden="true"></i> Start recording</button>
       <button id="capture-stop" class="button" disabled>Stop</button>
@@ -198,11 +199,11 @@
     </div>
     <p id="capture-status" class="hint" aria-live="polite"></p>
     <section id="capture-edit" aria-label="Trim and save reference audio" hidden>
-      <canvas id="capture-waveform" height="72" aria-label="Recording waveform and trim selection"></canvas>
+      <canvas id="capture-waveform" height="72" aria-label="Recording waveform and trim selection. Drag either edge or enter Start and End below."></canvas>
       <div class="capture-trim">
         <label>Start (s)<input id="capture-from" type="number" step="0.01" min="0"></label>
         <label>End (s)<input id="capture-to" type="number" step="0.01" min="0"></label>
-
+        <button id="capture-reset-trim" type="button" class="quiet">Reset trim</button>
       </div>
       <div class="capture-trim capture-cleanup">
         <label>Level (dB)<input id="capture-gain" type="number" min="-24" max="24" step="0.5" value="0"></label>

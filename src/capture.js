@@ -3,11 +3,8 @@
   const dialog = $('capture-dialog');
   const canvas = $('capture-waveform');
   const maximum = 120;
-  let cycle = 0;
-  let recorder;
-  let stream;
-  let timer;
-  let captureStarted = 0;
+  let recording;
+  let trimEdge;
   let buffer;
   let peaks;
   let context;
@@ -15,7 +12,12 @@
   let previewRequest = 0;
   let folders = {};
   let mode = 'narration';
-  let stopping = false;
+  const autoTrim = $('capture-auto-trim');
+  const trimPreference = 'speaker.capture.trimSeconds';
+  try {
+    const seconds = Number(localStorage.getItem(trimPreference));
+    if (Number.isFinite(seconds) && seconds >= 0 && seconds <= maximum) autoTrim.value = seconds;
+  } catch {}
 
   function message(text, error = false) {
     $('capture-status').textContent = text;
@@ -30,6 +32,7 @@
     $('capture-start').disabled = recording || waiting;
     $('capture-stop').disabled = !recording || waiting;
     $('capture-kind').disabled = recording || waiting;
+    autoTrim.disabled = recording || waiting;
   }
 
   function stopPreview() {
@@ -40,6 +43,21 @@
     }
     $('capture-preview').textContent = '▶ Original';
     $('capture-processed').textContent = '▶ With cleanup';
+  }
+
+  function minimumLength() {
+    return $('capture-kind').value === 'voices' ? 1 : 0.05;
+  }
+
+  function applyDefaultTrim() {
+    if (!buffer) return;
+    const end = $('capture-to').valueAsNumber;
+    const limit = Math.max(0, Math.floor((end - minimumLength() + 1e-9) * 100) / 100);
+    const requested = autoTrim.valueAsNumber || 0;
+    $('capture-from').value = Math.min(limit, requested).toFixed(2);
+    if (end < minimumLength()) message('The recording is too short to save for this capture type.', true);
+    else if (requested > limit) message('The start was limited to leave enough audio to save.');
+    draw();
   }
 
   function range() {
@@ -76,9 +94,16 @@
       ctx.fillStyle = x >= first && x <= last ? '#9bbdff' : '#596982';
       ctx.fillRect(x, (height - bar) / 2, 1, bar);
     }
+    if (selected) {
+      ctx.fillStyle = '#bdd6ff';
+      for (const edge of [first, last]) {
+        const x = Math.min(width - 3, Math.max(0, edge - 1));
+        ctx.fillRect(x, 0, 3, height);
+        ctx.fillRect(x, height / 2 - 6, 5, 12);
+      }
+    }
     $('capture-preview').disabled = !selected;
-    const minimum = $('capture-kind').value === 'voices' ? 1 : 0.05;
-    $('capture-processed').disabled = !selected || selected[1] - selected[0] < buffer.sampleRate * minimum;
+    $('capture-processed').disabled = !selected || selected[1] - selected[0] < buffer.sampleRate * minimumLength();
     $('capture-save').disabled = $('capture-processed').disabled;
   }
 
@@ -108,85 +133,107 @@
     $('capture-start').lastChild.textContent = ' Record again';
     const quiet = peaks.every(peak => peak < 0.0025);
     message(quiet ? 'The capture looks silent. Check that the source is playing through the default output device.' : 'Preview the selection before saving.', quiet);
-    draw();
+    applyDefaultTrim();
   }
 
-  function endTracks() {
-    clearInterval(timer);
-    stream?.getTracks().forEach(track => track.stop());
-    stream = null;
+  function release(session) {
+    clearTimeout(session.timeout);
+    session.worklet?.disconnect();
+    session.source?.disconnect();
+    session.stream?.getTracks().forEach(track => track.stop());
+    void session.audio.close().catch(() => {});
+    if (recording === session) recording = null;
+  }
+
+  function fail(session, error) {
+    if (recording !== session) return;
+    release(session);
+    setControls(false);
+    message(error, true);
   }
 
   function stop() {
-    if (!recorder || stopping) return;
-    stopping = true;
+    const session = recording;
+    if (!session?.worklet || session.stopping) return;
+    session.stopping = true;
     setControls(false, true);
     message('Preparing the recording…');
-    if (recorder.state !== 'inactive') recorder.stop();
-    else endTracks();
+    clearTimeout(session.timeout);
+    session.timeout = setTimeout(() => fail(session, 'The audio stream stopped responding.'), 5000);
+    session.worklet.port.postMessage('stop');
   }
 
-  async function start() {
-    const current = ++cycle;
-    setControls(false, true);
-    stopPreview();
-    // Keep the screen track alive for Electron's capture session. The recorder gets audio tracks only.
-    try {
-      const capture = await navigator.mediaDevices.getDisplayMedia({
-        audio: true, video: { width: { ideal: 320 }, height: { ideal: 180 }, frameRate: { ideal: 1 } }
-      });
-      if (current !== cycle || !dialog.open) {
-        capture.getTracks().forEach(track => track.stop());
-        return;
-      }
-      stream = capture;
-      const tracks = capture.getAudioTracks();
-      if (!tracks.length) throw new Error('Windows did not provide system audio.');
-      const chunks = [];
-      recorder = new MediaRecorder(new MediaStream(tracks), { mimeType: 'audio/webm;codecs=opus' });
-      recorder.addEventListener('dataavailable', event => { if (event.data.size) chunks.push(event.data); });
-      recorder.addEventListener('error', event => {
-        if (current !== cycle) return;
-        endTracks();
-        recorder = null;
-        setControls(false);
-        message(event.error?.message || 'Recording failed.', true);
-      });
-      recorder.addEventListener('stop', async () => {
-        if (current !== cycle || !dialog.open) return;
-        recorder = null;
-        endTracks();
-        try {
-          if (!chunks.length) throw new Error('No audio was captured.');
-          context ||= new AudioContext({ sampleRate: 48000 });
-          const data = await new Blob(chunks, { type: 'audio/webm;codecs=opus' }).arrayBuffer();
-          const decoded = await context.decodeAudioData(data);
-          if (current === cycle && dialog.open) showRecording(decoded);
-        } catch (error) {
-          if (current === cycle) message(errorText(error), true);
-        } finally {
-          if (current === cycle) setControls(false);
-        }
-      });
-      for (const track of capture.getTracks()) track.addEventListener('ended', stop, { once: true });
-      stopping = false;
-      recorder.start(250);
-      captureStarted = performance.now();
+  function receive(session, { data }) {
+    if (recording !== session || !dialog.open) return;
+    if (data.type === 'start') {
+      clearTimeout(session.timeout);
       $('capture-edit').hidden = true;
       $('capture-clock').textContent = '0.0 s';
       setControls(true);
       message('Recording system audio…');
-      timer = setInterval(() => {
-        const elapsed = (performance.now() - captureStarted) / 1000;
-        $('capture-clock').textContent = elapsed.toFixed(1) + ' s';
-        if (elapsed >= maximum) stop();
-      }, 100);
-    } catch (error) {
-      endTracks();
-      if (current === cycle && dialog.open) {
+    } else if (data.type === 'samples') {
+      session.blocks.push(data.samples);
+      session.frames += data.samples[0].length;
+      $('capture-clock').textContent = (session.frames / session.audio.sampleRate).toFixed(1) + ' s';
+    } else if (data.type === 'end') {
+      const rate = session.audio.sampleRate;
+      release(session);
+      try {
+        if (!data.frames || data.frames !== session.frames) throw new Error('No complete recording was captured.');
+        const decoded = new AudioBuffer({
+          sampleRate: rate, length: data.frames, numberOfChannels: session.blocks[0].length
+        });
+        let offset = 0;
+        for (const block of session.blocks) {
+          for (const [index, samples] of block.entries()) decoded.copyToChannel(samples, index, offset);
+          offset += block[0].length;
+        }
+        context ||= new AudioContext({ sampleRate: 48000 });
+        showRecording(decoded);
+      } catch (error) {
+        message(errorText(error), true);
+      } finally {
         setControls(false);
-        message('Could not start system-audio capture. ' + errorText(error), true);
       }
+    }
+  }
+
+  async function start() {
+    setControls(false, true);
+    stopPreview();
+    message('Connecting to system audio…');
+    const session = { audio: new AudioContext({ sampleRate: 48000 }), blocks: [], frames: 0 };
+    recording = session;
+    try {
+      // Start both requests from the click. Keep the display track alive until capture ends.
+      const audioReady = session.audio.resume().then(() => session.audio.audioWorklet.addModule('capture-worklet.js'));
+      const streamReady = navigator.mediaDevices.getDisplayMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        video: { width: { ideal: 320 }, height: { ideal: 180 }, frameRate: { ideal: 1 } }
+      }).then(stream => {
+        if (recording !== session || !dialog.open) stream.getTracks().forEach(track => track.stop());
+        else session.stream = stream;
+        return stream;
+      });
+      await Promise.all([audioReady, streamReady]);
+      if (recording !== session || !dialog.open) return;
+      const tracks = session.stream.getAudioTracks();
+      if (!tracks.length) throw new Error('Windows did not provide system audio.');
+      session.source = session.audio.createMediaStreamSource(new MediaStream(tracks));
+      session.worklet = new AudioWorkletNode(session.audio, 'speaker-pcm-capture', {
+        channelCount: 2, channelCountMode: 'clamped-max', channelInterpretation: 'discrete',
+        processorOptions: { seconds: maximum }
+      });
+      session.worklet.port.onmessage = event => receive(session, event);
+      session.worklet.addEventListener('processorerror', () => fail(session, 'The recorder stopped processing audio.'));
+      for (const track of session.stream.getTracks()) track.addEventListener('ended', () => {
+        if (recording === session) stop();
+      }, { once: true });
+      session.timeout = setTimeout(() => fail(session, 'No audio stream arrived. Check your Windows output device.'), 5000);
+      // The processor has a silent output so recording cannot feed back into the loopback.
+      session.source.connect(session.worklet).connect(session.audio.destination);
+    } catch (error) {
+      fail(session, 'Could not start system-audio capture. ' + errorText(error));
     }
   }
 
@@ -321,10 +368,7 @@
   }
   $('capture-close').addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => {
-    cycle++;
-    if (recorder?.state === 'recording') recorder.stop();
-    recorder = null;
-    endTracks();
+    if (recording) release(recording);
     stopPreview();
     setControls(false);
     if ($('capture-edit').hidden) {
@@ -343,6 +387,54 @@
     stopPreview();
     draw();
   });
+  autoTrim.addEventListener('change', () => {
+    const seconds = Math.max(0, Math.min(maximum, autoTrim.valueAsNumber || 0));
+    autoTrim.value = seconds;
+    try { localStorage.setItem(trimPreference, String(seconds)); } catch {}
+    if (!$('capture-edit').hidden) {
+      stopPreview();
+      applyDefaultTrim();
+    }
+  });
+
+  $('capture-reset-trim').addEventListener('click', () => {
+    if (!buffer) return;
+    stopPreview();
+    $('capture-from').value = '0.00';
+    $('capture-to').value = $('capture-to').max;
+    draw();
+  });
+
+  function moveTrim(event) {
+    if (!trimEdge || !buffer) return;
+    const bounds = canvas.getBoundingClientRect();
+    const point = ((event.clientX - bounds.left) / bounds.width) * buffer.duration;
+    const from = $('capture-from');
+    const to = $('capture-to');
+    const minimum = minimumLength();
+    if (trimEdge === 'start') {
+      const upper = Math.max(0, Math.floor((to.valueAsNumber - minimum + 1e-9) * 100) / 100);
+      from.value = Math.max(0, Math.min(upper, point)).toFixed(2);
+    } else {
+      const lower = Math.ceil((from.valueAsNumber + minimum - 1e-9) * 100) / 100;
+      to.value = Math.min(Number(to.max), Math.max(lower, point)).toFixed(2);
+    }
+    draw();
+  }
+
+  canvas.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !buffer || !range()) return;
+    const bounds = canvas.getBoundingClientRect();
+    const point = ((event.clientX - bounds.left) / bounds.width) * buffer.duration;
+    trimEdge = Math.abs(point - $('capture-from').valueAsNumber) <= Math.abs(point - $('capture-to').valueAsNumber)
+      ? 'start' : 'end';
+    canvas.setPointerCapture(event.pointerId);
+    stopPreview();
+    moveTrim(event);
+  });
+  canvas.addEventListener('pointermove', moveTrim);
+  canvas.addEventListener('lostpointercapture', () => { trimEdge = null; });
+
   window.addEventListener('resize', draw);
   window.addEventListener('speaker-mode', event => { mode = event.detail; });
 })();
