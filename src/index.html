@@ -6,39 +6,125 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; media-src speaker-audio:; object-src 'none'; base-uri 'none'">
   <title>Speaker</title>
   <link rel="stylesheet" href="styles.css">
+  <script src="timeline.js" defer></script>
   <script src="renderer.js" defer></script>
   <script src="capture.js" defer></script>
+  <script src="library.js" defer></script>
+  <script src="navigation.js" defer></script>
 </head>
 <body>
   <header class="titlebar">
     <span class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Speaker</span>
-    <span class="title-divider"></span>
-    <nav class="mode-tabs" aria-label="Passage type">
-      <button id="narration-tab" class="quiet" aria-pressed="true">Narration</button>
-      <button id="dialogue-tab" class="quiet" aria-pressed="false">Dialogue</button>
+    <nav class="menubar" aria-label="Application menu">
+      <details class="command-menu"><summary>File</summary><div class="command-list">
+        <button id="open-project">Open timeline project…</button>
+        <button id="save-project">Save timeline project…</button>
+        <hr>
+        <button data-command="open-passage">Open passage… <span>Ctrl+O</span></button>
+        <button data-command="save-passage">Save passage… <span>Ctrl+S</span></button>
+        <button data-command="export" disabled>Export WAV…</button>
+      </div></details>
+      <details class="command-menu"><summary>View</summary><div class="command-list">
+        <button data-open-view="voices">Voices</button>
+        <button data-open-view="references">Voice References</button>
+        <button data-open-view="effects">Effects</button>
+        <button data-open-view="timing">Timing and render options</button>
+        <button data-open-view="capture">System audio capture</button>
+        <button data-open-view="engine">Engine settings</button>
+        <hr><button id="toggle-sidebar">Toggle sidebar <span>Ctrl+B</span></button>
+      </div></details>
+      <details class="command-menu"><summary>Render</summary><div class="command-list">
+        <button data-command="render" disabled>Render passage <span>Ctrl+Enter</span></button>
+        <button data-command="cancel" disabled>Cancel render</button>
+        <hr><button data-open-view="timing">Timing and render options</button>
+      </div></details>
     </nav>
-    <button id="engine-button" class="quiet title-action">Engine settings</button>
   </header>
-  <div class="workspace">
-    <aside class="voice-panel panel" aria-labelledby="voices-heading">
-      <div class="panel-heading"><h2 id="voices-heading">Voice references</h2></div>
+  <div class="workspace drawer-open">
+    <nav class="activity-bar" aria-label="Activity bar">
+      <button class="activity-button" data-view="voices" aria-controls="activity-drawer" aria-pressed="true" aria-expanded="true" aria-label="Voices" title="Voices"><span class="rail-icon rail-files" aria-hidden="true"></span></button>
+      <button class="activity-button" data-view="references" aria-controls="activity-drawer" aria-pressed="false" aria-expanded="false" aria-label="Voice References" title="Voice References"><span class="rail-icon rail-library" aria-hidden="true"></span></button>
+      <button class="activity-button" data-view="timing" aria-controls="activity-drawer" aria-pressed="false" aria-expanded="false" aria-label="Timing" title="Timing"><span class="rail-icon rail-clock" aria-hidden="true"></span></button>
+      <button class="activity-button" data-view="effects" aria-controls="activity-drawer" aria-pressed="false" aria-expanded="false" aria-label="Effects" title="Effects"><span class="rail-icon rail-effects" aria-hidden="true"></span></button>
+      <button class="activity-button" data-view="capture" aria-controls="activity-drawer" aria-pressed="false" aria-expanded="false" aria-label="System audio capture" title="System audio capture"><span class="rail-icon rail-record" aria-hidden="true"></span></button>
+      <button class="activity-button activity-bottom" data-view="engine" aria-controls="activity-drawer" aria-pressed="false" aria-expanded="false" aria-label="Engine settings" title="Engine settings"><span class="rail-icon rail-sliders" aria-hidden="true"></span></button>
+    </nav>
+    <aside id="activity-drawer" class="drawer" aria-label="Activity panel">
+      <section class="drawer-panel" data-panel="voices" aria-labelledby="voices-heading">
+        <div class="panel-heading"><h2 id="voices-heading">Voices</h2></div>
       <div id="reference-slots" class="reference-slots"></div>
-      <div class="reference-tools">
-        <button id="capture-open" class="button capture-button"><i aria-hidden="true"></i> Capture system audio</button>
-        <button id="reference-folder" class="quiet">Open reference folder</button>
-      </div>
+        <div class="reference-tools">
+          <button class="button" data-open-view="references">Manage Voice References</button>
+        </div>
+      </section>
+      <section class="drawer-panel" data-panel="timing" aria-labelledby="timing-heading" hidden>
+        <div class="panel-heading"><h2 id="timing-heading">Timing</h2></div>
+      <div class="timing-readout"><span>Estimated duration</span><output id="estimate">—</output></div>
+      <div class="slot-meter" id="slot-meter" hidden><progress id="slot-progress" max="1" value="0" aria-label="Estimated portion of the slot"></progress><span id="slot-note"></span></div>
+      <label class="setting"><span>Video slot</span><span class="number-field"><input type="number" id="target" min="0.5" max="1800" step="0.1" placeholder="Optional"><span>sec</span></span></label>
+      <label class="check"><input id="fit" type="checkbox" disabled><span>Fit WAV to slot</span></label>
+      <p class="hint">Fit adds silence or speeds up speech. Marked pauses keep their length.</p>
+      <hr>
+      <div class="slider-header"><label for="speed">Speech speed</label><output id="speed-label">1.00×</output></div>
+      <input id="speed" type="range" min="0.7" max="1.5" step="0.01" value="1">
+      <div class="range-labels"><span>Slower</span><span>Faster</span></div>
+      <label class="setting baseline"><span>Estimate baseline</span><span class="number-field"><input type="number" id="wpm" min="70" max="300" step="1" value="155"><span>wpm</span></span></label>
+      <details class="advanced"><summary>Render options</summary>
+        <label class="setting"><span>Device</span><select id="device"><option value="auto">Auto</option><option value="cuda">GPU</option><option value="cpu">CPU</option></select></label>
+        <label class="setting"><span>Seed</span><input type="number" id="seed" min="0" max="4294967295" step="1" value="92473"></label>
+      </details>
+      </section>
+      <section class="drawer-panel" data-panel="references" aria-labelledby="reference-library-heading" hidden>
+        <div class="panel-heading"><h2 id="reference-library-heading">Voice References</h2><button class="quiet" data-refresh-library>Refresh</button></div>
+        <h3 class="library-heading">Preferred <output id="preferred-count"></output></h3>
+        <div id="preferred-list" class="asset-list"></div>
+        <h3 class="library-heading">All Other Voices <output id="other-count"></output></h3>
+        <div id="other-list" class="asset-list"></div>
+        <div class="reference-tools">
+          <button class="button" data-audio-folder="voices">Open reference folder</button>
+          <button class="quiet" data-open-view="capture">Capture a reference…</button>
+        </div>
+      </section>
+      <section class="drawer-panel" data-panel="effects" aria-labelledby="effects-heading" hidden>
+        <div class="panel-heading"><h2 id="effects-heading">Effects <output id="effects-count"></output></h2><button class="quiet" data-refresh-library>Refresh</button></div>
+        <div id="effects-list" class="asset-list"></div>
+        <div class="reference-tools">
+          <button class="button" data-audio-folder="effects">Open effects folder</button>
+          <button class="quiet" data-open-view="capture">Capture a sound effect…</button>
+        </div>
+      </section>
+      <section class="drawer-panel" data-panel="capture" aria-labelledby="capture-panel-heading" hidden>
+        <div class="panel-heading"><h2 id="capture-panel-heading">System audio</h2></div>
+        <p class="panel-description">Record audio playing on this computer, then trim a voice reference or a sound effect.</p>
+        <div class="capture-choices">
+          <button id="capture-open" class="button capture-button" data-capture-kind="voices"><i aria-hidden="true"></i> Capture voice reference</button>
+          <button class="button capture-button" data-capture-kind="effects"><i aria-hidden="true"></i> Capture sound effect</button>
+        </div>
+      </section>
+      <section class="drawer-panel" data-panel="engine" aria-labelledby="engine-heading" hidden>
+        <div class="panel-heading"><h2 id="engine-heading">Engine settings</h2></div>
+        <p id="engine-details" class="panel-description"></p>
+        <div id="engine-paths"></div>
+        <h3 class="library-heading">Audio libraries</h3>
+        <div id="audio-paths"></div>
+      </section>
       <audio id="reference-player" preload="none"></audio>
     </aside>
     <main class="script-panel" aria-labelledby="script-heading">
       <div class="document-bar">
-        <h1 id="script-heading">Passage</h1>
-        <div class="button-row"><button class="quiet" id="open-passage">Open text</button><button class="quiet" id="save-passage">Save text</button></div>
+        <h1 id="script-heading" class="sr-only">Passage</h1>
+    <nav class="mode-tabs" aria-label="Passage type">
+      <button id="narration-tab" class="quiet" aria-pressed="true">Narration</button>
+      <button id="dialogue-tab" class="quiet" aria-pressed="false">Dialogue</button>
+    </nav>
+        <div class="editor-actions"><button id="open-passage" class="quiet">Open text</button><button id="save-passage" class="quiet">Save text</button></div>
       </div>
+      <div class="script-work">
       <label class="sr-only" for="title">Passage title</label>
       <input class="passage-title" id="title" placeholder="Untitled passage" maxlength="90">
       <section class="editor" aria-label="Script editor">
         <div class="toolbar">
-          <span id="speaker-tools" class="speaker-tools" hidden><button id="speaker1-mark" class="cue" title="Label the current line as Speaker 1">Speaker 1</button><button id="speaker2-mark" class="cue" title="Label the current line as Speaker 2">Speaker 2</button></span>
+          <span id="speaker-tools" class="speaker-tools" hidden><button id="speaker1-mark" class="cue" title="Label the current line as Speaker 1">Speaker 1</button><button id="speaker2-mark" class="cue" title="Label the current line as Speaker 2">Speaker 2</button><button id="speaker3-mark" class="cue" title="Label the current line as Speaker 3">Speaker 3</button></span>
           <button class="cue" id="emphasis" title="Emphasize the selected words"><strong>Emphasis</strong></button>
           <label class="sr-only" for="tone">Apply tone to selected text</label>
           <select id="tone" class="cue">
@@ -54,6 +140,32 @@
         <textarea id="text" spellcheck="true" maxlength="24000" placeholder="Paste or write the words you want spoken."></textarea>
         <div class="editor-footer"><span id="editor-help">Select words to apply a tone or emphasis.</span><span id="word-count">0 words</span></div>
       </section>
+      <section class="timeline" aria-labelledby="timeline-heading">
+        <div class="timeline-toolbar">
+          <h2 id="timeline-heading">Timeline</h2>
+          <output id="timeline-duration" title="Timeline end"></output>
+          <label class="timeline-zoom">Zoom<input id="timeline-zoom" type="range" min="50" max="170" value="110" step="5" aria-label="Timeline zoom"></label>
+          <button id="timeline-effects" type="button" class="quiet" data-open-view="effects">Effects library</button>
+        </div>
+        <div class="timeline-scroll" id="timeline-scroll">
+          <div class="timeline-grid" id="timeline-grid"></div>
+        </div>
+        <p id="timeline-message" class="timeline-message">Drag speech clips to overlap turns. Drop effects from the library.</p>
+        <div id="timeline-inspector" class="timeline-inspector" hidden>
+          <span id="clip-label" class="clip-label"></span>
+          <label>Start (s)<input id="clip-start" type="number" min="0" max="1800" step="0.05"></label>
+          <span id="clip-measured"></span>
+          <div id="clip-effect-controls" hidden>
+            <label>Lane<select id="clip-track"><option value="1">Effects 1</option><option value="2">Effects 2</option></select></label>
+            <label>Length (s)<input id="clip-duration" type="number" min="0.05" max="300" step="0.05"></label>
+            <label>Trim in (s)<input id="clip-trim" type="number" min="0" max="1800" step="0.05"></label>
+            <label>Level (dB)<input id="clip-gain" type="number" min="-30" max="18" step="1"></label>
+            <label>Distance<select id="clip-ambience"><option value="dry">Dry</option><option value="near">Near</option><option value="distant">Distant</option></select></label>
+            <label class="timeline-check"><input id="clip-loop" type="checkbox"> Loop</label>
+          </div>
+          <button id="clip-remove" type="button" class="quiet"></button>
+        </div>
+      </section>
       <section class="take" aria-labelledby="take-heading">
         <div class="take-heading"><h2 id="take-heading">Rendered take</h2><span id="take-length">—</span></div>
         <div class="transport">
@@ -65,34 +177,20 @@
         <audio id="take-player" preload="metadata"></audio>
         <div class="take-details"><span id="take-details">Render a passage to preview the audio.</span><button id="show-export" class="quiet" hidden>Show file</button></div>
       </section>
-    </main>
-    <aside class="settings-panel panel" aria-labelledby="timing-heading">
-      <div class="panel-heading"><h2 id="timing-heading">Timing</h2></div>
-      <div class="timing-readout"><span>Estimated duration</span><output id="estimate">—</output></div>
-      <div class="slot-meter" id="slot-meter" hidden><progress id="slot-progress" max="1" value="0" aria-label="Estimated portion of the slot"></progress><span id="slot-note"></span></div>
-      <label class="setting"><span>Video slot</span><span class="number-field"><input type="number" id="target" min="0.5" max="1800" step="0.1" placeholder="Optional"><span>sec</span></span></label>
-      <label class="check"><input id="fit" type="checkbox" disabled><span>Fit WAV to slot</span></label>
-      <p class="hint">Fit adds silence or speeds up speech. Marked pauses keep their length.</p>
-      <hr>
-      <div class="slider-header"><label for="speed">Speech speed</label><output id="speed-label">1.00×</output></div>
-      <input id="speed" type="range" min="0.7" max="1.5" step="0.01" value="1">
-      <div class="range-labels"><span>Slower</span><span>Faster</span></div>
-      <label class="setting baseline"><span>Estimate baseline</span><span class="number-field"><input type="number" id="wpm" min="70" max="300" step="1" value="155"><span>wpm</span></span></label>
-      <details class="advanced"><summary>Render options</summary>
-        <label class="setting"><span>Device</span><select id="device"><option value="auto">Auto</option><option value="cuda">GPU</option><option value="cpu">CPU</option></select></label>
-        <label class="setting"><span>Seed</span><input type="number" id="seed" min="0" max="4294967295" step="1" value="92473"></label>
-      </details>
       <div class="render-area">
         <progress id="render-progress" max="1" value="0" hidden aria-label="Render progress"></progress>
         <button id="render" class="primary" disabled>Render passage <kbd>Ctrl ↵</kbd></button>
         <button id="cancel" class="button" hidden>Cancel render</button>
       </div>
-    </aside>
+      </div>
+    </main>
   </div>
-  <footer class="status"><span class="status-dot"></span><span id="status" aria-live="polite">Checking the local engine…</span><span class="status-end">WAV · 48 kHz · 24-bit</span></footer>
+  <footer class="status"><span class="status-dot"></span><span id="status" aria-live="polite">Checking the local engine…</span><button id="status-timing" class="status-timing" data-open-view="timing" title="Open timing controls">Estimate <output id="status-estimate">—</output></button><span class="status-end">WAV · 48 kHz · 24-bit</span></footer>
   <dialog id="capture-dialog" aria-labelledby="capture-title">
     <div class="dialog-heading"><h2 id="capture-title">Capture system audio</h2><button id="capture-close" class="quiet">Close</button></div>
     <p class="capture-hint">Play the source on this computer. Capture a stretch with one clear speaker, then trim the recording to the part you want.</p>
+    <label class="setting capture-kind">Save as<select id="capture-kind"><option value="voices">Voice reference</option><option value="effects">Sound effect</option></select></label>
+    <p id="capture-destination" class="hint"></p>
     <div class="capture-transport">
       <button id="capture-start" class="button capture-button"><i aria-hidden="true"></i> Start recording</button>
       <button id="capture-stop" class="button" disabled>Stop</button>
@@ -104,19 +202,29 @@
       <div class="capture-trim">
         <label>Start (s)<input id="capture-from" type="number" step="0.01" min="0"></label>
         <label>End (s)<input id="capture-to" type="number" step="0.01" min="0"></label>
-        <button id="capture-preview" class="button">▶ Play selection</button>
+
+      </div>
+      <div class="capture-trim capture-cleanup">
+        <label>Level (dB)<input id="capture-gain" type="number" min="-24" max="24" step="0.5" value="0"></label>
+        <label class="capture-check"><input id="capture-denoise" type="checkbox"> Reduce steady noise</label>
+        <button id="capture-preview" class="button">▶ Original</button>
+        <button id="capture-processed" class="button">▶ With cleanup</button>
       </div>
       <div class="capture-save">
         <label>File name<input id="capture-name" type="text" maxlength="90" placeholder="Reference voice"></label>
-        <label>Assign to<select id="capture-assign"><option value="">Save only</option><option value="narrator">Narrator</option><option value="speaker1">Speaker 1</option><option value="speaker2">Speaker 2</option></select></label>
+        <label id="capture-assignment">Assign to<select id="capture-assign"><option value="">Save only</option><option value="narrator">Narrator</option><option value="speaker1">Speaker 1</option><option value="speaker2">Speaker 2</option><option value="speaker3">Speaker 3</option></select></label>
+        <label id="capture-preference" class="capture-check"><input id="capture-preferred" type="checkbox"> Add to Preferred</label>
         <button id="capture-save" class="primary">Save WAV</button>
       </div>
     </section>
   </dialog>
-  <dialog id="engine-dialog">
-    <form method="dialog" class="dialog-heading"><h2>Engine settings</h2><button class="quiet" aria-label="Close engine settings">Close</button></form>
-    <p id="engine-details"></p>
-    <div id="engine-paths"></div>
+  <dialog id="rename-audio" aria-labelledby="rename-audio-title">
+    <form id="rename-form">
+      <div class="dialog-heading"><h2 id="rename-audio-title">Rename audio file</h2><button id="rename-cancel" type="button" class="quiet">Cancel</button></div>
+      <label class="rename-field">File name <input id="rename-name" type="text" maxlength="90" required></label>
+      <p class="hint error" id="rename-error" aria-live="polite"></p>
+      <button class="primary" id="rename-submit">Rename</button>
+    </form>
   </dialog>
 </body>
 </html>

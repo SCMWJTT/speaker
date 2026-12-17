@@ -1,16 +1,16 @@
 const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, protocol, shell } = require('electron');
 const fs = require('node:fs/promises');
-const { existsSync, createReadStream } = require('node:fs');
+const { existsSync, createReadStream, constants } = require('node:fs');
 const { spawn, execFile } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const { promisify } = require('node:util');
-const { parsePassage, parseDialogue, estimatePassage, renderPlan } = require('./passage.cjs');
+const { timelineTurns, estimatedTurns, estimatePassage, renderPlan } = require('./passage.cjs');
 
 const execute = promisify(execFile);
-const audioExtensions = new Set(['.wav', '.flac', '.mp3', '.m4a', '.ogg', '.opus', '.aiff', '.aif']);
+const library = require('./library.cjs');
 const sharedModels = process.env.SPEAKER_MODELS || 'H:/DATA/comfyui-models';
 const videoOutput = 'H:/DATA/AUDIO/comfy/Editorial TTS';
 const defaultRoot = process.env.SPEAKER_COMFY_ROOT || 'G:/_Dev/Comfy';
@@ -18,7 +18,9 @@ const defaultSource = process.env.SPEAKER_COMFY_SOURCE || path.join(
   process.env.LOCALAPPDATA || '', 'Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI'
 );
 const voices = new Map();
-const referenceSlots = new Set(['narrator', 'speaker1', 'speaker2']);
+let assets = new Map();
+const referenceSlots = new Set(['narrator', 'speaker1', 'speaker2', 'speaker3']);
+const caches = new Map();
 let window;
 let settings;
 let temporary;
@@ -46,7 +48,7 @@ async function readSettings() {
 async function saveSettings() {
   const file = settingsFile();
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const temporaryFile = file + '.new';
+  const temporaryFile = file + '.' + randomUUID() + '.new';
   await fs.writeFile(temporaryFile, JSON.stringify(settings, null, 2));
   await fs.rename(temporaryFile, file);
 }
@@ -68,7 +70,7 @@ function config() {
   if (!comfySource) problems.push('Choose the Comfy source folder that contains folder_paths.py.');
   if (!model || !existsSync(path.join(model, 'tokenizer.json'))) problems.push('Choose your installed Chatterbox English model folder.');
   if (!ffmpegPath) problems.push('Install FFmpeg on PATH or choose ffmpeg.exe in Engine settings.');
-  return { root, suite, model, comfySource, python, ffmpeg: ffmpegPath, problems };
+  return { root, suite, model, comfySource, python, ffmpeg: ffmpegPath, problems, folders: { voices: libraryFolder('voices'), effects: libraryFolder('effects') } };
 }
 
 async function findFfmpeg() {
@@ -83,9 +85,31 @@ async function findFfmpeg() {
   return null;
 }
 
-function referenceFolder() {
+function libraryFolder(kind) {
+  if (!library.kinds.has(kind)) throw new Error('Choose a voice or effects folder.');
   const local = 'H:/DATA/AUDIO/comfy';
-  return path.join(existsSync(local) ? local : path.join(app.getPath('documents'), 'Speaker'), 'Reference Voices');
+  const base = existsSync(local) ? local : path.join(app.getPath('documents'), 'Speaker');
+  return settings.folders?.[kind] || path.join(base, kind === 'voices' ? 'Reference Voices' : 'Effects');
+}
+
+async function libraryState() {
+  const folderErrors = {};
+  const results = await Promise.all([...library.kinds].map(async kind => {
+    try {
+      return await library.scan(kind, libraryFolder(kind), kind === 'voices' ? settings.preferred || [] : []);
+    } catch (error) {
+      folderErrors[kind] = error.code === 'EACCES' ? 'This folder cannot be read. Choose another folder in Settings.' : 'Unable to read this folder.';
+      return [];
+    }
+  }));
+  assets = new Map(results.flat().map(item => [item.id, item]));
+  return { references: references(), voices: results[0], effects: results[1], folderErrors };
+}
+
+function asset(id, kind) {
+  const item = assets.get(id);
+  if (!item || (kind && item.kind !== kind)) throw new Error('This file is no longer in the library. Refresh and try again.');
+  return item;
 }
 
 function references() {
@@ -95,7 +119,7 @@ function references() {
   voices.clear();
   for (const slot of referenceSlots) {
     const file = files[slot] === undefined && slot === 'narrator' ? fallback : files[slot];
-    if (!file || !audioExtensions.has(path.extname(file).toLowerCase()) || !existsSync(file)) continue;
+    if (!file || !library.audioExtensions.has(path.extname(file).toLowerCase()) || !existsSync(file)) continue;
     const id = createHash('sha256').update(path.resolve(file).toLowerCase()).digest('hex').slice(0, 20);
     const voice = { id, file, name: path.basename(file), url: 'speaker-audio://voice/' + id };
     voices.set(id, voice);
@@ -108,24 +132,52 @@ async function setReference(slot, file) {
   if (!referenceSlots.has(slot)) throw new Error('Choose a speaker slot.');
   settings.references = { ...settings.references, [slot]: file };
   await saveSettings();
-  return references();
+  return libraryState();
 }
 
-function captureWav(bytes) {
-  if (!(bytes instanceof ArrayBuffer) || bytes.byteLength < 44 || bytes.byteLength > 12_100_000) {
+function captureWav(bytes, kind) {
+  if (!(bytes instanceof ArrayBuffer) || bytes.byteLength < 44 || bytes.byteLength > 24_000_044) {
     throw new Error('Record a clip under two minutes.');
   }
   const wav = Buffer.from(bytes);
+  const channels = wav.readUInt16LE(22);
+  const rate = wav.readUInt32LE(24);
+  const frames = (wav.length - 44) / (channels * 2);
   if (wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 16) !== 'WAVEfmt ' ||
       wav.toString('ascii', 36, 40) !== 'data' || wav.readUInt32LE(4) !== wav.length - 8 ||
-      wav.readUInt32LE(16) !== 16 || wav.readUInt16LE(20) !== 1 ||
-      wav.readUInt16LE(22) !== 1 || wav.readUInt16LE(34) !== 16 ||
-      wav.readUInt32LE(40) !== wav.length - 44 || (wav.length - 44) % 2 ||
-      wav.readUInt32LE(24) < 8000 || wav.readUInt32LE(24) > 48000 ||
-      wav.length - 44 < 2 * wav.readUInt32LE(24)) {
-    throw new Error('Trim to at least one second of audio before saving.');
+      wav.readUInt32LE(16) !== 16 || wav.readUInt16LE(20) !== 1 || ![1, 2].includes(channels) ||
+      wav.readUInt16LE(34) !== 16 || wav.readUInt32LE(28) !== rate * channels * 2 ||
+      wav.readUInt16LE(32) !== channels * 2 || wav.readUInt32LE(40) !== wav.length - 44 ||
+      !Number.isInteger(frames) || rate < 8000 || rate > 48000) {
+    throw new Error('The captured WAV is invalid.');
+  }
+  if (frames < rate * (kind === 'voices' ? 1 : 0.05) || frames > rate * 122) {
+    throw new Error(kind === 'voices' ? 'Trim to at least one second of audio.' : 'Trim to at least 0.05 seconds of audio.');
   }
   return wav;
+}
+
+async function processCapture(payload) {
+  if (!library.kinds.has(payload.kind)) throw new Error('Choose Voice reference or Sound effect.');
+  const wav = captureWav(payload.bytes, payload.kind);
+  const gain = number(payload.gain ?? 0, 'Level', -24, 24);
+  if (!gain && !payload.denoise) return wav;
+  if (!ffmpegPath) throw new Error('Choose FFmpeg in Settings to clean up a capture.');
+  const dir = await fs.mkdtemp(path.join(temporary, 'cleanup-'));
+  try {
+    const input = path.join(dir, 'capture.wav');
+    const output = path.join(dir, 'processed.wav');
+    const filters = [];
+    if (payload.denoise === true) filters.push('afftdn=nr=10:tn=1');
+    if (gain) filters.push('volume=' + gain + 'dB');
+    filters.push('alimiter=limit=0.891:level=false:latency=true');
+    await fs.writeFile(input, wav);
+    await execute(ffmpegPath, ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', input,
+      '-af', filters.join(','), '-c:a', 'pcm_s16le', output], { windowsHide: true, timeout: 45000 });
+    return await fs.readFile(output);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 function number(value, label, min, max) {
@@ -139,8 +191,64 @@ function parseOptions(payload) {
   const speed = number(payload.speed, 'Speed', 0.7, 1.5);
   const wpm = number(payload.wpm, 'Baseline words per minute', 70, 300);
   const target = payload.target === null ? null : number(payload.target, 'Video slot', 0.5, 1800);
-  const pieces = payload.mode === 'dialogue' ? parseDialogue(payload.text) : parsePassage(payload.text);
-  return { speed, wpm, target, pieces, fit: payload.fit === true && target !== null };
+  const mode = payload.mode === 'dialogue' ? 'dialogue' : 'narration';
+  const turns = timelineTurns(payload.text, mode);
+  const pieces = turns.flatMap(turn => turn.gap ? [{ type: 'pause', seconds: turn.gap }, ...turn.pieces] : turn.pieces);
+  return { speed, wpm, target, pieces, turns, mode, fit: payload.fit === true && target !== null };
+}
+
+async function effectLength(file) {
+  const exe = ffmpegPath && path.isAbsolute(ffmpegPath)
+    ? path.join(path.dirname(ffmpegPath), 'ffprobe.exe') : 'ffprobe';
+  try {
+    const { stdout } = await execute(exe, ['-v', 'error', '-show_entries', 'format=duration',
+      '-of', 'default=noprint_wrappers=1:nokey=1', file], { windowsHide: true, timeout: 7000 });
+    const duration = Number(stdout.trim());
+    if (duration > 0 && Number.isFinite(duration)) return Math.min(duration, 300);
+  } catch (error) {
+    throw new Error('Could not read this effect’s duration. Check FFprobe and preview the source file.');
+  }
+  throw new Error('This effect has no readable duration.');
+}
+
+async function arrangementFor(payload, turns) {
+  const moved = payload?.speech || {};
+  const clips = payload?.effects || [];
+  if (!Array.isArray(clips) || clips.length > 100) throw new Error('Use at most 100 effects in one take.');
+  const speech = {};
+  for (const turn of turns) {
+    if (Object.hasOwn(moved, turn.id)) speech[turn.id] = number(moved[turn.id], 'Speech offset', -1800, 1800);
+  }
+  if (!clips.length) return { speech, effects: [] };
+  const sounds = new Map((await library.scan('effects', libraryFolder('effects')))
+    .map(item => [library.key(item.relative), item]));
+  const ids = new Set();
+  const effects = clips.map(clip => {
+    if (typeof clip?.id !== 'string' || !/^[a-z0-9-]{1,80}$/i.test(clip.id) ||
+        ids.has(clip.id) || typeof clip.file !== 'string' || ![1, 2].includes(clip.track)) {
+      throw new Error('An effects clip is invalid.');
+    }
+    ids.add(clip.id);
+    const source = sounds.get(library.key(clip.file));
+    if (!source) throw new Error('Missing effect: ' + clip.file + '. Check the Effects folder or remove the clip.');
+    if (!['near', 'distant', 'dry'].includes(clip.ambience)) throw new Error('Choose a valid ambience.');
+    return { id: clip.id, track: clip.track, file: source.file, label: source.name,
+      start: number(clip.start, 'Effect start', 0, 1800),
+      duration: number(clip.duration, 'Effect duration', 0.05, 300),
+      trim: number(clip.trim, 'Effect trim', 0, 1800),
+      gain: number(clip.gain, 'Effect level', -30, 18),
+      loop: clip.loop === true, ambience: clip.ambience };
+  });
+  return { speech, effects };
+}
+
+async function speechCache(mode, fingerprint) {
+  const previous = caches.get(mode);
+  if (previous?.fingerprint === fingerprint) return previous.directory;
+  const directory = await fs.mkdtemp(path.join(temporary, 'speech-'));
+  caches.set(mode, { fingerprint, directory });
+  if (previous) void fs.rm(previous.directory, { recursive: true, force: true }).catch(() => {});
+  return directory;
 }
 
 function publishProgress(payload) {
@@ -196,47 +304,103 @@ async function runWorker(job, owner) {
 }
 
 function registerHandlers() {
-  ipcMain.handle('initial', () => ({ references: references(), referenceFolder: referenceFolder(), engine: config() }));
-  ipcMain.handle('pick-reference', async (_event, slot) => {
-    if (!referenceSlots.has(slot)) throw new Error('Choose a speaker slot.');
-    const folder = referenceFolder();
-    await fs.mkdir(folder, { recursive: true });
-    const pick = await dialog.showOpenDialog(window, {
-      title: 'Choose reference audio', defaultPath: folder, properties: ['openFile'],
-      filters: [{ name: 'Audio', extensions: [...audioExtensions].map(ext => ext.slice(1)) }]
-    });
-    if (pick.canceled) return null;
-    const file = pick.filePaths[0];
-    if (!audioExtensions.has(path.extname(file).toLowerCase())) throw new Error('Choose an audio file.');
-    return setReference(slot, file);
+  ipcMain.handle('initial', async () => ({ library: await libraryState(), engine: config() }));
+  ipcMain.handle('read-library', libraryState);
+  ipcMain.handle('select-reference', (_event, slot, id) => {
+    const item = id ? asset(id, 'voices') : null;
+    if (item && !(settings.preferred || []).some(relative => library.key(relative) === library.key(item.relative))) {
+      throw new Error('Mark this file as preferred in Voice References first.');
+    }
+    return setReference(slot, item?.file ?? null);
   });
-  ipcMain.handle('clear-reference', (_event, slot) => setReference(slot, null));
-  ipcMain.handle('open-reference-folder', async () => {
-    const folder = referenceFolder();
+  ipcMain.handle('prefer-reference', async (_event, id, preferred) => {
+    const item = asset(id, 'voices');
+    const list = (settings.preferred || []).filter(relative => library.key(relative) !== library.key(item.relative));
+    settings.preferred = preferred === true ? [...list, item.relative] : list;
+    await saveSettings();
+    return libraryState();
+  });
+  ipcMain.handle('open-audio-folder', async (_event, kind) => {
+    const folder = libraryFolder(kind);
     await fs.mkdir(folder, { recursive: true });
     const error = await shell.openPath(folder);
     if (error) throw new Error(error);
   });
-  ipcMain.handle('save-reference', async (_event, payload) => {
-    if (payload.slot && !referenceSlots.has(payload.slot)) throw new Error('Choose a speaker slot.');
-    const wav = captureWav(payload.bytes);
-    const folder = referenceFolder();
-    await fs.mkdir(folder, { recursive: true });
-    const name = safeName(payload.name).replace(/\.wav$/i, '');
-    const pick = await dialog.showSaveDialog(window, {
-      title: 'Save reference voice', defaultPath: path.join(folder, name + '.wav'),
-      filters: [{ name: 'WAV audio', extensions: ['wav'] }]
+  ipcMain.handle('pick-audio-folder', async (_event, kind) => {
+    const old = libraryFolder(kind);
+    const pick = await dialog.showOpenDialog(window, {
+      title: kind === 'voices' ? 'Choose reference voices folder' : 'Choose sound effects folder',
+      defaultPath: old, properties: ['openDirectory']
     });
     if (pick.canceled) return null;
-    const file = /\.wav$/i.test(pick.filePath) ? pick.filePath : pick.filePath + '.wav';
-    const partial = path.join(path.dirname(file), '.' + randomUUID() + '.wav');
-    try {
-      await fs.writeFile(partial, wav, { flag: 'wx' });
-      await fs.rename(partial, file);
-    } finally {
-      await fs.rm(partial, { force: true }).catch(() => {});
+    const folder = pick.filePaths[0];
+    settings.folders = { ...settings.folders, [kind]: folder };
+    if (kind === 'voices') {
+      const refs = { ...settings.references };
+      for (const [slot, file] of Object.entries(refs)) {
+        if (!file) continue;
+        const relative = path.relative(old, file);
+        if (!path.isAbsolute(relative) && relative && !relative.split(path.sep).includes('..')) {
+          refs[slot] = path.join(folder, relative);
+        }
+      }
+      settings.references = refs;
     }
-    return { file, references: payload.slot ? await setReference(payload.slot, file) : references() };
+    await saveSettings();
+    return { library: await libraryState(), engine: config() };
+  });
+  ipcMain.handle('rename-audio', async (_event, id, name) => {
+    const item = asset(id);
+    const dest = library.renamedFile(item.file, name);
+    if (dest === item.file) return libraryState();
+    try {
+      if (dest.toLowerCase() === item.file.toLowerCase()) {
+        await fs.rename(item.file, dest);
+      } else {
+        await fs.copyFile(item.file, dest, constants.COPYFILE_EXCL);
+        try {
+          await fs.unlink(item.file);
+        } catch (error) {
+          await fs.unlink(dest).catch(() => {});
+          throw error;
+        }
+      }
+    } catch (error) {
+      if (error.code === 'EEXIST') throw new Error('A file with that name already exists.');
+      throw error;
+    }
+    if (item.kind === 'voices') {
+      settings.preferred = (settings.preferred || []).map(relative =>
+        library.key(relative) === library.key(item.relative) ? path.relative(libraryFolder('voices'), dest) : relative
+      );
+      settings.references = Object.fromEntries(Object.entries(settings.references || {}).map(([slot, file]) =>
+        [slot, file && path.resolve(file).toLowerCase() === path.resolve(item.file).toLowerCase() ? dest : file]
+      ));
+      await saveSettings();
+    }
+    return { ...await libraryState(), renamed: { kind: item.kind, from: item.relative,
+      to: path.relative(libraryFolder(item.kind), dest) } };
+  });
+  ipcMain.handle('preview-capture', async (_event, payload) => new Uint8Array(await processCapture(payload)));
+  ipcMain.handle('save-capture', async (_event, payload) => {
+    const folder = libraryFolder(payload.kind);
+    if (payload.slot && (payload.kind !== 'voices' || !referenceSlots.has(payload.slot))) throw new Error('Choose a speaker slot.');
+    const stem = library.checkedName(payload.name).replace(/\.wav$/i, '');
+    const file = path.join(folder, library.checkedName(stem) + '.wav');
+    const wav = await processCapture(payload);
+    await fs.mkdir(folder, { recursive: true });
+    try {
+      await fs.writeFile(file, wav, { flag: 'wx' });
+    } catch (error) {
+      if (error.code === 'EEXIST') throw new Error('A file with that name already exists. Choose a different name.');
+      throw error;
+    }
+    if (payload.kind === 'voices' && (payload.preferred === true || payload.slot)) {
+      settings.preferred = [...new Set([...(settings.preferred || []), path.basename(file)])];
+      if (payload.slot) settings.references = { ...settings.references, [payload.slot]: file };
+      await saveSettings();
+    }
+    return { file, library: await libraryState() };
   });
   ipcMain.handle('pick-engine-path', async (_event, key) => {
     const choices = {
@@ -257,6 +421,28 @@ function registerHandlers() {
       if (key === 'ffmpeg') ffmpegPath = await findFfmpeg();
     }
     return config();
+  });
+  ipcMain.handle('open-project', async () => {
+    const pick = await dialog.showOpenDialog(window, {
+      title: 'Open timeline project', properties: ['openFile'], filters: [{ name: 'Speaker project', extensions: ['json'] }]
+    });
+    if (pick.canceled) return null;
+    const file = pick.filePaths[0];
+    if ((await fs.stat(file)).size > 400_000) throw new Error('This project file is too large.');
+    const project = JSON.parse((await fs.readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+    if (project?.type !== 'speaker-project' || project.version !== 1) throw new Error('Choose a Speaker timeline project.');
+    parseOptions(project.settings);
+    return project.settings;
+  });
+  ipcMain.handle('save-project', async (_event, payload) => {
+    parseOptions(payload);
+    const pick = await dialog.showSaveDialog(window, {
+      title: 'Save timeline project', defaultPath: safeName(payload.title) + '.speaker.json',
+      filters: [{ name: 'Speaker project', extensions: ['json'] }]
+    });
+    if (pick.canceled) return null;
+    await fs.writeFile(pick.filePath, JSON.stringify({ type: 'speaker-project', version: 1, settings: payload }, null, 2), 'utf8');
+    return pick.filePath;
   });
   ipcMain.handle('open-passage', async () => {
     const pick = await dialog.showOpenDialog(window, {
@@ -282,16 +468,21 @@ function registerHandlers() {
   ipcMain.handle('estimate', (_event, payload) => {
     const options = parseOptions(payload);
     const speakers = [...new Set(options.pieces.filter(piece => piece.speaker).map(piece => piece.speaker))];
-    return { ...estimatePassage(options.pieces, options), speakers };
+    return { ...estimatePassage(options.pieces, options), speakers, turns: estimatedTurns(options.turns, options) };
+  });
+  ipcMain.handle('effect-info', async (_event, id) => {
+    const item = asset(id, 'effects');
+    return { relative: item.relative, name: item.name, duration: await effectLength(item.file) };
   });
   ipcMain.handle('render', async (_event, payload) => {
     if (active) throw new Error('A take is already rendering.');
     const engine = config();
     if (engine.problems.length) throw new Error(engine.problems.join(' '));
     const options = parseOptions(payload);
-    const plan = renderPlan(options.pieces);
+    const turns = options.turns.map(({ pieces, ...turn }) => ({ ...turn, plan: renderPlan(pieces) }));
+    const plan = turns.flatMap(turn => turn.plan);
     const spoken = plan.filter(piece => piece.type === 'speech');
-    if (!spoken.length) throw new Error('Enter something to narrate.');
+    if (!spoken.length && !payload.arrangement?.effects?.length) throw new Error('Enter something to narrate or add an effect.');
     const choices = references();
     const voiceFiles = {};
     for (const speaker of new Set(spoken.map(piece => piece.speaker || 0))) {
@@ -309,9 +500,18 @@ function registerHandlers() {
     active = owner;
     let directory;
     try {
+      const arrangement = await arrangementFor(payload.arrangement, turns);
+      const refs = await Promise.all(Object.entries(voiceFiles).map(async ([speaker, file]) => {
+        const info = await fs.stat(file);
+        return [speaker, file, info.size, info.mtimeMs];
+      }));
+      const fingerprint = createHash('sha256').update(JSON.stringify([turns, refs, seed, payload.device, engine.model])).digest('hex');
+      const cache = await speechCache(options.mode, fingerprint);
       directory = await fs.mkdtemp(path.join(temporary, 'take-'));
       const output = path.join(directory, 'narration.wav');
-      const info = await runWorker({ ...engine, ...options, plan, voices: voiceFiles, output, seed, device: payload.device }, owner);
+      const { speed, fit, target } = options;
+      const info = await runWorker({ ...engine, speed, fit, target, turns, arrangement, cache,
+        voices: voiceFiles, output, seed, device: payload.device }, owner);
       const old = latest;
       latest = { id, output, title: safeName(payload.title), directory };
       if (old) void fs.rm(old.directory, { recursive: true, force: true }).catch(() => {});
@@ -367,7 +567,8 @@ app.whenReady().then(async () => {
   protocol.handle('speaker-audio', async request => {
     const url = new URL(request.url);
     const id = url.pathname.slice(1);
-    const file = url.hostname === 'voice' ? voices.get(id)?.file
+    const file = url.hostname === 'asset' ? assets.get(id)?.file
+      : url.hostname === 'voice' ? voices.get(id)?.file
       : url.hostname === 'take' && id === latest?.id ? latest.output : null;
     if (!file) return new Response('Audio not found', { status: 404 });
 
@@ -409,8 +610,8 @@ app.whenReady().then(async () => {
   registerHandlers();
   window = new BrowserWindow({
     width: 1270, height: 830, minWidth: 920, minHeight: 670,
-    title: 'Speaker', backgroundColor: '#0d1016', titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#0d1016', symbolColor: '#c3ccd8', height: 40 },
+    title: 'Speaker', backgroundColor: '#1b1e26', titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#222630', symbolColor: '#c5cbd6', height: 35 },
     autoHideMenuBar: true, webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true
     }

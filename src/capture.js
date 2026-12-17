@@ -12,6 +12,8 @@
   let peaks;
   let context;
   let preview;
+  let previewRequest = 0;
+  let folders = {};
   let mode = 'narration';
   let stopping = false;
 
@@ -27,14 +29,17 @@
   function setControls(recording, waiting = false) {
     $('capture-start').disabled = recording || waiting;
     $('capture-stop').disabled = !recording || waiting;
+    $('capture-kind').disabled = recording || waiting;
   }
 
   function stopPreview() {
+    previewRequest++;
     if (preview) {
       preview.stop();
       preview = null;
     }
-    $('capture-preview').textContent = '▶ Play selection';
+    $('capture-preview').textContent = '▶ Original';
+    $('capture-processed').textContent = '▶ With cleanup';
   }
 
   function range() {
@@ -72,7 +77,9 @@
       ctx.fillRect(x, (height - bar) / 2, 1, bar);
     }
     $('capture-preview').disabled = !selected;
-    $('capture-save').disabled = !selected || selected[1] - selected[0] < buffer.sampleRate;
+    const minimum = $('capture-kind').value === 'voices' ? 1 : 0.05;
+    $('capture-processed').disabled = !selected || selected[1] - selected[0] < buffer.sampleRate * minimum;
+    $('capture-save').disabled = $('capture-processed').disabled;
   }
 
   function showRecording(decoded) {
@@ -92,7 +99,10 @@
     $('capture-from').max = end;
     $('capture-to').max = end;
     $('capture-clock').textContent = buffer.duration.toFixed(1) + ' s';
-    $('capture-name').value = 'Reference ' + new Date().toLocaleString('sv-SE').replaceAll(':', '-');
+    $('capture-name').value = ($('capture-kind').value === 'voices' ? 'Reference ' : 'Effect ') + new Date().toLocaleString('sv-SE').replaceAll(':', '-');
+    $('capture-preferred').checked = false;
+    $('capture-gain').value = '0';
+    $('capture-denoise').checked = false;
     $('capture-assign').value = mode === 'dialogue' ? '' : 'narrator';
     $('capture-edit').hidden = false;
     $('capture-start').lastChild.textContent = ' Record again';
@@ -180,29 +190,59 @@
     }
   }
 
-  async function playSelection() {
+  function captureOptions(selection) {
+    const kind = $('capture-kind').value;
+    return {
+      kind, bytes: encodeWav(...selection, kind),
+      gain: $('capture-gain').valueAsNumber, denoise: $('capture-denoise').checked
+    };
+  }
+
+  async function playSelection(processed) {
     if (preview) return stopPreview();
     const selection = range();
     if (!selection) return;
+    const request = ++previewRequest;
+    const clicked = $(processed ? 'capture-processed' : 'capture-preview');
     await context.resume();
+    let audio = buffer;
+    let start = selection[0] / buffer.sampleRate;
+    let length = (selection[1] - selection[0]) / buffer.sampleRate;
+    if (processed) {
+      clicked.disabled = true;
+      message('Preparing cleanup preview…');
+      try {
+        const data = await window.speaker.previewCapture(captureOptions(selection));
+        audio = await context.decodeAudioData(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+        start = 0;
+        length = audio.duration;
+        if (request === previewRequest && dialog.open) message('Previewing the processed selection.');
+      } finally { draw(); }
+    }
+    if (request !== previewRequest || !dialog.open) return;
     const source = context.createBufferSource();
-    source.buffer = buffer;
+    source.buffer = audio;
     source.connect(context.destination);
     source.onended = () => {
-      if (preview === source) {
-        preview = null;
-        $('capture-preview').textContent = '▶ Play selection';
-      }
+      if (preview === source) stopPreviewLabels();
       source.disconnect();
     };
     preview = source;
-    source.start(0, selection[0] / buffer.sampleRate, (selection[1] - selection[0]) / buffer.sampleRate);
-    $('capture-preview').textContent = 'Pause';
+    source.start(0, start, length);
+    clicked.textContent = 'Ⅱ Stop preview';
   }
 
-  function encodeWav(start, end) {
+  function stopPreviewLabels() {
+    preview = null;
+    $('capture-preview').textContent = '▶ Original';
+    $('capture-processed').textContent = '▶ With cleanup';
+  }
+
+  function encodeWav(start, end, kind) {
     const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
-    const size = (end - start) * 2;
+    const stereo = kind === 'effects' && channels.length >= 2;
+    const count = stereo ? 2 : 1;
+    const size = (end - start) * count * 2;
     const data = new ArrayBuffer(44 + size);
     const view = new DataView(data);
     for (const [offset, label] of [[0, 'RIFF'], [8, 'WAVEfmt '], [36, 'data']]) {
@@ -211,21 +251,31 @@
     view.setUint32(4, 36 + size, true);
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
+    view.setUint16(22, count, true);
     view.setUint32(24, buffer.sampleRate, true);
-    view.setUint32(28, buffer.sampleRate * 2, true);
-    view.setUint16(32, 2, true);
+    view.setUint32(28, buffer.sampleRate * count * 2, true);
+    view.setUint16(32, count * 2, true);
     view.setUint16(34, 16, true);
     view.setUint32(40, size, true);
     let peak = 0;
-    for (let i = start; i < end; i++) {
-      let sum = 0;
-      for (const channel of channels) sum += channel[i];
-      const sample = Math.max(-1, Math.min(1, sum / channels.length));
+    let index = 44;
+    function append(value) {
+      const sample = Math.max(-1, Math.min(1, value));
       peak = Math.max(peak, Math.abs(sample));
-      view.setInt16(44 + (i - start) * 2, sample * (sample < 0 ? 32768 : 32767), true);
+      view.setInt16(index, sample * (sample < 0 ? 32768 : 32767), true);
+      index += 2;
     }
-    if (peak < 0.0025) throw new Error('This selection is silent. Choose a section with audible speech.');
+    for (let i = start; i < end; i++) {
+      if (stereo) {
+        append(channels[0][i]);
+        append(channels[1][i]);
+      } else {
+        let sum = 0;
+        for (const channel of channels) sum += channel[i];
+        append(sum / channels.length);
+      }
+    }
+    if (peak < 0.0025) throw new Error('This selection is silent. Choose a section with audible sound.');
     return data;
   }
 
@@ -236,14 +286,14 @@
     setControls(false, true);
     $('capture-save').disabled = true;
     try {
-      const bytes = encodeWav(...selection);
-      const result = await window.speaker.saveReference({
-        bytes, name: $('capture-name').value.trim(), slot: $('capture-assign').value
+      const options = captureOptions(selection);
+      const result = await window.speaker.saveCapture({
+        ...options, name: $('capture-name').value.trim(),
+        preferred: options.kind === 'voices' && $('capture-preferred').checked,
+        slot: options.kind === 'voices' ? $('capture-assign').value : ''
       });
-      if (result) {
-        window.dispatchEvent(new CustomEvent('speaker-references', { detail: result.references }));
-        message('Saved ' + result.file);
-      }
+      publishLibrary(result.library);
+      message('Saved ' + result.file);
     } catch (error) {
       message(errorText(error), true);
     } finally {
@@ -252,11 +302,23 @@
     }
   }
 
-  $('capture-open').addEventListener('click', () => {
-    document.querySelectorAll('audio').forEach(player => player.pause());
-    dialog.showModal();
+  function updateKind() {
+    stopPreview();
+    const kind = $('capture-kind').value;
+    $('capture-assignment').hidden = kind !== 'voices';
+    $('capture-preference').hidden = kind !== 'voices';
+    $('capture-destination').textContent = folders[kind] || '';
     draw();
-  });
+  }
+
+  for (const button of document.querySelectorAll('[data-capture-kind]')) {
+    button.addEventListener('click', () => {
+      document.querySelectorAll('audio').forEach(player => player.pause());
+      $('capture-kind').value = button.dataset.captureKind;
+      dialog.showModal();
+      updateKind();
+    });
+  }
   $('capture-close').addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => {
     cycle++;
@@ -272,9 +334,12 @@
   });
   $('capture-start').addEventListener('click', start);
   $('capture-stop').addEventListener('click', stop);
-  $('capture-preview').addEventListener('click', () => playSelection().catch(error => message(errorText(error), true)));
+  $('capture-preview').addEventListener('click', () => playSelection(false).catch(error => message(errorText(error), true)));
+  $('capture-processed').addEventListener('click', () => playSelection(true).catch(error => message(errorText(error), true)));
+  $('capture-kind').addEventListener('change', updateKind);
+  window.addEventListener('speaker-folders', event => { folders = event.detail; updateKind(); });
   $('capture-save').addEventListener('click', save);
-  for (const id of ['capture-from', 'capture-to']) $(id).addEventListener('input', () => {
+  for (const id of ['capture-from', 'capture-to', 'capture-gain', 'capture-denoise']) $(id).addEventListener('input', () => {
     stopPreview();
     draw();
   });

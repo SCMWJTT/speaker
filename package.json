@@ -1,7 +1,7 @@
 {
   "name": "speaker",
   "productName": "Speaker",
-  "version": "0.2.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Local narration studio for video production",
   "main": "src/main.cjs",
