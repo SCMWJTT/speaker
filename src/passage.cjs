@@ -69,37 +69,75 @@ function parsePassage(source) {
   return pieces;
 }
 
-function parseDialogue(source) {
+function dialogueTurns(source) {
   if (typeof source !== 'string' || source.length > 24_000) {
     throw new Error('Keep each passage under 24,000 characters.');
   }
   const turns = [];
   let turn;
   for (const [index, line] of source.split(/\r?\n/).entries()) {
-    const match = /^\s*(?:speaker\s*([12])\s*:|\[speaker\s*([12])\]\s*:?)\s*(.*)$/i.exec(line);
+    const match = /^\s*(?:speaker\s*([123])\s*:|\[speaker\s*([123])\]\s*:?)\s*(.*)$/i.exec(line);
     if (match) {
       turn = { speaker: Number(match[1] || match[2]), text: match[3] };
       turns.push(turn);
+    } else if (/^\s*(?:speaker\s*\d+\s*:|\[speaker\s*\d+\])/i.test(line)) {
+      throw new Error('Use Speaker 1, Speaker 2, or Speaker 3 (line ' + (index + 1) + ').');
     } else if (turn) {
       turn.text += '\n' + line;
     } else if (line.trim()) {
-      throw new Error('Label the first line “Speaker 1:” or “Speaker 2:” (line ' + (index + 1) + ').');
+      throw new Error('Label the first line “Speaker 1:”, “Speaker 2:”, or “Speaker 3:” (line ' + (index + 1) + ').');
     }
   }
+  return turns;
+}
 
-  const result = [];
+function timelineTurns(source, mode) {
+  if (typeof source !== 'string' || source.length > 24_000) throw new Error('Keep each passage under 24,000 characters.');
+  if (/^\s*effects\s*:/im.test(source)) throw new Error('Place effects on the Effects lanes, separate from the passage.');
+  const groups = mode === 'dialogue' ? dialogueTurns(source) : source.split(/\r?\n[ \t]*\r?\n/).map(text => ({ speaker: 0, text }));
   let previous;
-  for (const { speaker, text } of turns) {
-    const pieces = parsePassage(text).map(piece => piece.type === 'speech' ? { ...piece, speaker } : piece);
+  let previousPause = false;
+  const turns = [];
+  const occurrences = new Map();
+  const { createHash } = require('node:crypto');
+  // A cue that spans multiple paragraphs remains one narration block.
+  if (mode !== 'dialogue' && groups.length > 1) {
+    parsePassage(source);
+    try { groups.forEach(group => parsePassage(group.text)); }
+    catch { groups.splice(0, groups.length, { speaker: 0, text: source }); }
+  }
+  for (const group of groups) {
+    const pieces = parsePassage(group.text).map(piece => piece.type === 'speech' && group.speaker
+      ? { ...piece, speaker: group.speaker } : piece);
     if (!pieces.length) continue;
     const hasSpeech = pieces.some(piece => piece.type === 'speech');
-    if (hasSpeech && previous && previous !== speaker && result.at(-1)?.type !== 'pause' && pieces[0].type !== 'pause') {
-      result.push({ type: 'pause', seconds: 0.28 });
-    }
-    result.push(...pieces);
-    if (hasSpeech) previous = speaker;
+    const gap = hasSpeech && previous !== undefined && previous !== group.speaker && !previousPause &&
+      pieces[0].type !== 'pause' ? 0.28 : 0;
+    const label = pieces.filter(piece => piece.type === 'speech').map(piece => piece.text).join(' ').slice(0, 160);
+    const hash = createHash('sha256').update(JSON.stringify([group.speaker, group.text.trim()])).digest('hex').slice(0, 16);
+    const count = (occurrences.get(hash) || 0) + 1;
+    occurrences.set(hash, count);
+    turns.push({ id: hash + '-' + count, speaker: group.speaker, pieces, gap, label });
+    if (hasSpeech) previous = group.speaker;
+    previousPause = pieces.at(-1).type === 'pause';
   }
-  return result;
+  return turns;
+}
+
+function parseDialogue(source) {
+  return timelineTurns(source, 'dialogue').flatMap(turn => turn.gap
+    ? [{ type: 'pause', seconds: turn.gap }, ...turn.pieces] : turn.pieces);
+}
+
+function estimatedTurns(turns, options) {
+  let base = 0;
+  return turns.map(turn => {
+    base += turn.gap;
+    const timing = estimatePassage(turn.pieces, options);
+    const row = { id: turn.id, speaker: turn.speaker, label: turn.label, base, duration: timing.seconds };
+    base += timing.seconds;
+    return row;
+  });
 }
 
 function speedFor(piece) {
@@ -150,4 +188,4 @@ function renderPlan(pieces) {
   });
 }
 
-module.exports = { tones, parsePassage, parseDialogue, estimatePassage, renderPlan };
+module.exports = { tones, parsePassage, parseDialogue, timelineTurns, estimatedTurns, estimatePassage, renderPlan };
